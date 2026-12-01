@@ -325,6 +325,76 @@ class Embeddings(ABC):
         return await self.encode(texts)
 
 
+#: The attention-mask helper transformers dropped from PreTrainedModel in the 5.22 line.
+_LEGACY_ATTENTION_MASK = "get_extended_attention_mask"
+
+
+def _legacy_get_extended_attention_mask(self, attention_mask, input_shape, device=None, dtype=None):
+    """The PreTrainedModel.get_extended_attention_mask that transformers 5.22 removed.
+
+    Equivalent to the 4.x implementation, decoder branch included, so a model file
+    written against the old API sees exactly the values it used to.
+    """
+    import torch
+
+    if attention_mask.dim() == 3:
+        extended_attention_mask = attention_mask[:, None, :, :]
+    elif attention_mask.dim() == 2:
+        if getattr(getattr(self, "config", None), "is_decoder", False):
+            batch_size, seq_length = attention_mask.shape
+            seq_ids = torch.arange(input_shape[-1], device=attention_mask.device)
+            causal_mask = seq_ids[None, None, :].repeat(batch_size, seq_length, 1) <= seq_ids[None, :, None]
+            causal_mask = causal_mask.to(attention_mask.dtype)
+            if causal_mask.shape[1] < attention_mask.shape[1]:
+                prefix_seq_len = attention_mask.shape[1] - causal_mask.shape[1]
+                causal_mask = torch.cat(
+                    [
+                        torch.ones(
+                            (batch_size, seq_length, prefix_seq_len),
+                            device=attention_mask.device,
+                            dtype=causal_mask.dtype,
+                        ),
+                        causal_mask,
+                    ],
+                    axis=-1,
+                )
+            extended_attention_mask = causal_mask[:, None, :, :] * attention_mask[:, None, None, :]
+        else:
+            extended_attention_mask = attention_mask[:, None, None, :]
+    else:
+        raise ValueError(f"Wrong shape for attention_mask (shape {attention_mask.shape}), expected 2D or 3D")
+
+    if dtype is None:
+        dtype = getattr(self, "dtype", torch.float32)
+    extended_attention_mask = extended_attention_mask.to(dtype=dtype)
+    return (1.0 - extended_attention_mask) * torch.finfo(dtype).min
+
+
+def restore_extended_attention_mask_api() -> bool:
+    """Put ``get_extended_attention_mask`` back on PreTrainedModel for trust_remote_code models.
+
+    transformers 5.22 removed the helper, but architectures that ship their own
+    modeling file still call it from ``forward()`` — nomic-ai/nomic-embed-text-v1
+    does, and since the embeddings startup probe is where it first runs, the
+    removal is a fatal startup error (#7015). Installed only when the installed
+    transformers no longer has it, so this is a no-op wherever it still exists.
+
+    Returns True when the shim was installed.
+    """
+    try:
+        from transformers import PreTrainedModel
+    except ImportError:
+        return False
+    if hasattr(PreTrainedModel, _LEGACY_ATTENTION_MASK):
+        return False
+    setattr(PreTrainedModel, _LEGACY_ATTENTION_MASK, _legacy_get_extended_attention_mask)
+    logger.info(
+        "transformers no longer provides PreTrainedModel.%s; restored it for trust_remote_code models",
+        _LEGACY_ATTENTION_MASK,
+    )
+    return True
+
+
 class LocalSTEmbeddings(Embeddings):
     """
     Local embeddings implementation using SentenceTransformers.
@@ -422,6 +492,11 @@ class LocalSTEmbeddings(Embeddings):
                 transformers_logger.setLevel(logging.ERROR)
 
                 try:
+                    if self.trust_remote_code:
+                        # A hub model ships the transformers API of its day; when a helper
+                        # it calls has since been removed from the base class, the first
+                        # forward pass (our startup probe) dies and takes startup with it.
+                        restore_extended_attention_mask_api()
                     self._model = SentenceTransformer(
                         self.model_name,
                         device=device,

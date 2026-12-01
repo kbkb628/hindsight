@@ -2,6 +2,7 @@ import asyncio
 import contextvars
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -108,3 +109,45 @@ async def test_local_embeddings_run_on_a_fixed_pool_and_keep_the_callers_context
     assert len(threads) <= 2
     assert all(name.startswith("local-embeddings") for name in threads)
     assert seen_banks == {f"bank-{i}" for i in range(20)}
+
+
+async def test_trust_remote_code_models_keep_the_extended_attention_mask_api():
+    """#7015: transformers 5.22 dropped PreTrainedModel.get_extended_attention_mask.
+
+    A hub architecture ships its own modeling file and calls that helper from
+    forward() — nomic-ai/nomic-embed-text-v1 does. The first thing our startup
+    probe does is one forward pass, so the removal is a fatal startup error, not a
+    degraded one. The check below runs where the remote code would first call it:
+    inside the model constructor, before any pass.
+    """
+    transformers = pytest.importorskip("transformers")
+    torch = pytest.importorskip("torch")
+    pre_trained_model = transformers.PreTrainedModel
+    helper = "get_extended_attention_mask"
+
+    encoder = SimpleNamespace(config=SimpleNamespace(is_decoder=False), dtype=torch.float32)
+    model = MagicMock()
+    model.get_embedding_dimension.return_value = 4
+    model.encode.side_effect = lambda texts, **_: np.zeros((len(texts), 4), dtype=np.float32)
+
+    def load_remote_code_architecture(name, **kwargs):
+        # What such a model does with the helper: 2D pad mask -> 4D additive mask.
+        assert hasattr(pre_trained_model, helper), (
+            "transformers no longer provides PreTrainedModel.get_extended_attention_mask, "
+            "but trust_remote_code architectures call it from forward() (#7015)"
+        )
+        extended = getattr(pre_trained_model, helper)(encoder, torch.tensor([[1, 1, 0]]), (1, 3))
+        assert extended.shape == (1, 1, 1, 3)
+        assert extended[0, 0, 0, 0] == 0 and extended[0, 0, 0, 2] < -1e4
+        return model
+
+    embeddings = LocalSTEmbeddings(model_name="test-model", force_cpu=True, trust_remote_code=True)
+    with (
+        patch("sentence_transformers.SentenceTransformer", side_effect=load_remote_code_architecture),
+        patch("hindsight_api.engine.embeddings.prefetch_local_model"),
+        patch("hindsight_api.engine.embeddings.align_local_model_weights"),
+        patch("hindsight_api.engine.embeddings.resolve_model_device_type", return_value="cpu"),
+    ):
+        await embeddings.initialize()
+
+    assert embeddings.dimension == 4
